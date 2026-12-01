@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wasm Game Canvas + IndexedDB Bridge Runner</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #0b0f17;
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      max-width: 640px;
+      height: auto;
+      border: 2px solid #38bdf8;
+      background: #05080f;
+      margin-bottom: 14px;
+    }
+    pre {
+      margin: 0;
+      padding: 12px;
+      background: #070b12;
+      border: 1px solid #1e293b;
+      color: #cbd5e1;
+      font-size: 12px;
+      line-height: 1.45;
+      max-height: 460px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="gameCanvas" width="640" height="480"></canvas>
+    <pre id="log">[BOOT] 起動中...</pre>
+  </div>
+
+  <script src="./out.js"></script>
+  <script>
+    const DB_NAME = "wasm_game_bridge_db";
+    const STORE_NAME = "bridge_saves";
+    const SAVE_RECORD_KEY = "auto_save_slot_1";
+
+    const DAT_SOURCES = [
+      { url: "./dat_dump.bin", dstAddr: 0x06a000, offset: 0x00000, maxBytes: 0x0c000, label: ".rdata" },
+      { url: "./dat_dump.bin", dstAddr: 0x076000, offset: 0x0c000, maxBytes: 0x06000, label: ".data" },
+      { url: "./score.dat",    dstAddr: 0x300000, offset: 0,       maxBytes: null,    label: "score.dat" },
+      { url: "./MD.dat",       dstAddr: 0x320000, offset: 0,       maxBytes: null,    label: "MD.dat" },
+      { url: "./IN.dat",       dstAddr: 0x380000, offset: 0,       maxBytes: null,    label: "IN.dat" },
+      { url: "./CM.dat",       dstAddr: 0x460000, offset: 0,       maxBytes: null,    label: "CM.dat" },
+      { url: "./TL.dat",       dstAddr: 0x560000, offset: 0,       maxBytes: null,    label: "TL.dat" },
+      { url: "./ED.dat",       dstAddr: 0x680000, offset: 0,       maxBytes: null,    label: "ED.dat" },
+      { url: "./ST.dat",       dstAddr: 0x880000, offset: 0,       maxBytes: null,    label: "ST.dat" },
+    ];
+
+    function openBridgeDb() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE_NAME)) {
+            db.createObjectStore(STORE_NAME);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function idbPut(key, value) {
+      const db = await openBridgeDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).put(value, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function idbGet(key) {
+      const db = await openBridgeDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const req = tx.objectStore(STORE_NAME).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function readBytesFromBridge(Module, startAddr, length) {
+      const out = new Uint8Array(length);
+      if (typeof Module._bridge_read_u8 === "function") {
+        for (let i = 0; i < length; i++) {
+          out[i] = Module._bridge_read_u8((startAddr + i) >>> 0) & 0xff;
+        }
+      }
+      return out;
+    }
+
+    function drawCanvasGui(canvas, view) {
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#05080f";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // 外枠
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(10, 10, canvas.width - 20, canvas.height - 20);
+
+      // メインゲーム画面エリア
+      ctx.strokeStyle = "#1d4ed8";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(22, 22, 404, canvas.height - 44);
+
+      ctx.fillStyle = "#7dd3fc";
+      ctx.font = "16px monospace";
+      ctx.fillText("GAME SCREEN (CANVAS)", 36, 50);
+
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "13px monospace";
+      ctx.fillText(`PHASE : ${view.phase}`, 36, 82);
+      ctx.fillText(`RET   : ${view.retText}`, 36, 106);
+      ctx.fillText(`STATS : ${view.statsText}`, 36, 130);
+
+      // メモリ先頭バイナリの簡易ビュー（0x000000..0x00007f）
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText("MEM[0x000000..0x00002f]:", 36, 170);
+      ctx.fillStyle = "#a5f3fc";
+      const line1 = view.memHexRow1 || "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+      const line2 = view.memHexRow2 || "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+      ctx.fillText(line1, 36, 192);
+      ctx.fillText(line2, 36, 212);
+
+      // 内部セーブ状態パネル（右側）
+      ctx.strokeStyle = "#475569";
+      ctx.strokeRect(438, 22, 180, canvas.height - 44);
+
+      ctx.fillStyle = "#fbbf24";
+      ctx.font = "14px monospace";
+      ctx.fillText("INTERNAL SAVE", 450, 50);
+
+      ctx.fillStyle = "#cbd5e1";
+      ctx.font = "12px monospace";
+      ctx.fillText(`DB: ${view.saveState}`, 450, 82, 156);
+      ctx.fillText(`ADDR: ${view.saveAddr}`, 450, 106, 156);
+      ctx.fillText(`LEN : ${view.saveLen}`, 450, 130, 156);
+      ctx.fillText(`TIME: ${view.saveTime}`, 450, 154, 156);
+      ctx.fillText(`TAG : ${view.saveTag}`, 450, 178, 156);
+
+      // ステータスバー
+      ctx.fillStyle = view.isError ? "#dc2626" : "#16a34a";
+      ctx.fillRect(36, canvas.height - 56, 376, 22);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "12px monospace";
+      ctx.fillText(view.bannerText, 46, canvas.height - 41);
+    }
+
+    function formatHexRows(Module) {
+      if (typeof Module._bridge_read_u8 !== "function") {
+        return { row1: "", row2: "" };
+      }
+      const p1 = [];
+      const p2 = [];
+      for (let i = 0; i < 16; i++) {
+        p1.push(Module._bridge_read_u8(i).toString(16).padStart(2, "0"));
+        p2.push(Module._bridge_read_u8(16 + i).toString(16).padStart(2, "0"));
+      }
+      return { row1: p1.join(" "), row2: p2.join(" ") };
+    }
+
+    async function loadDatSources(Module, sources, appendLog) {
+      const cache = new Map();
+      for (const item of sources) {
+        try {
+          let raw = cache.get(item.url);
+          if (!raw) {
+            const res = await fetch(item.url);
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status} (${item.url})`);
+            }
+            raw = new Uint8Array(await res.arrayBuffer());
+            cache.set(item.url, raw);
+          }
+
+          const start = item.offset || 0;
+          if (start < 0 || start >= raw.length) {
+            throw new Error(`offset 0x${start.toString(16)} 範囲外 (${raw.length})`);
+          }
+
+          const end = (typeof item.maxBytes === "number")
+            ? Math.min(raw.length, start + item.maxBytes)
+            : raw.length;
+          const slice = raw.subarray(start, end);
+          if (slice.length === 0) {
+            throw new Error("0 bytes");
+          }
+
+          const ptr = Module._malloc(slice.length);
+          if (!ptr) {
+            throw new Error("_malloc 失敗");
+          }
+          try {
+            Module.HEAPU8.set(slice, ptr);
+            Module._load_dat_bulk(item.dstAddr, ptr, slice.length);
+          } finally {
+            Module._free(ptr);
+          }
+
+          appendLog(`[DAT_OK] ${item.label} ${slice.length} bytes -> 0x${item.dstAddr.toString(16)}`);
+        } catch (err) {
+          appendLog(`[DAT_SKIP] ${item.label}: ${err.message}`);
+        }
+      }
+    }
+
+    (async () => {
+      const logEl = document.getElementById("log");
+      const canvas = document.getElementById("gameCanvas");
+      const pendingSaveTasks = [];
+
+      const view = {
+        phase: "INIT",
+        retText: "-",
+        statsText: "-",
+        saveState: "NONE",
+        saveAddr: "-",
+        saveLen: "-",
+        saveTime: "-",
+        saveTag: "-",
+        memHexRow1: "",
+        memHexRow2: "",
+        bannerText: "INITIALIZING...",
+        isError: false
+      };
+
+      const appendLog = (line) => {
+        console.log(line);
+        logEl.textContent += "\n" + line;
+        logEl.scrollTop = logEl.scrollHeight;
+      };
+
+      drawCanvasGui(canvas, view);
+
+      try {
+        logEl.textContent = "[INIT] createModule() 読み込み開始";
+        let ModuleRef = null;
+
+        const Module = await createModule({
+          print: (text) => {
+            appendLog("[C_STDOUT] " + text);
+            if (text.startsWith("[STUB_STATS]")) {
+              view.statsText = text.replace("[STUB_STATS]", "").trim();
+              if (ModuleRef) {
+                const hex = formatHexRows(ModuleRef);
+                view.memHexRow1 = hex.row1;
+                view.memHexRow2 = hex.row2;
+              }
+              drawCanvasGui(canvas, view);
+            }
+
+            const m = text.match(/\[BRIDGE_SAVE\]\s+addr=(0x[0-9a-fA-F]+)\s+len=(\d+)\s+tag=(\S+)/);
+            if (m && ModuleRef) {
+              const addr = parseInt(m[1], 16) >>> 0;
+              const len = parseInt(m[2], 10) >>> 0;
+              const tag = m[3];
+              const bytes = readBytesFromBridge(ModuleRef, addr, len);
+              const savedAt = new Date().toLocaleTimeString("ja-JP");
+
+              view.saveState = "SAVED";
+              view.saveAddr = `0x${addr.toString(16)}`;
+              view.saveLen = `${len}B`;
+              view.saveTime = savedAt;
+              view.saveTag = tag;
+              drawCanvasGui(canvas, view);
+
+              const task = idbPut(SAVE_RECORD_KEY, {
+                addr,
+                len,
+                tag,
+                savedAt,
+                bytes
+              }).then(() => {
+                appendLog(`[IDB_BRIDGE_STORED] key=${SAVE_RECORD_KEY} addr=0x${addr.toString(16)} len=${len} (${savedAt})`);
+              }).catch((e) => {
+                appendLog(`[IDB_BRIDGE_ERR] ${e && e.message ? e.message : e}`);
+              });
+              pendingSaveTasks.push(task);
+            }
+          },
+          printErr: (text) => {
+            appendLog("[C_STDERR] " + text);
+          }
+        });
+
+        ModuleRef = Module;
+        appendLog("[INIT] Wasm 初期化完了");
+
+        const prevRecord = await idbGet(SAVE_RECORD_KEY);
+        if (prevRecord && prevRecord.bytes) {
+          view.saveState = "LOADED";
+          view.saveAddr = `0x${(prevRecord.addr >>> 0).toString(16)}`;
+          view.saveLen = `${prevRecord.bytes.length}B`;
+          view.saveTime = prevRecord.savedAt || "PREV";
+          view.saveTag = prevRecord.tag || "idb";
+          appendLog(`[IDB_PREV_FOUND] ${prevRecord.bytes.length} bytes at 0x${(prevRecord.addr >>> 0).toString(16)}`);
+        }
+        drawCanvasGui(canvas, view);
+
+        if (typeof Module._reset_mem_and_stats === "function") {
+          Module._reset_mem_and_stats();
+        }
+        await loadDatSources(Module, DAT_SOURCES, appendLog);
+
+        if (prevRecord && prevRecord.bytes && prevRecord.bytes.length > 0) {
+          const restoreAddr = (prevRecord.addr >>> 0);
+          const restoreBytes = new Uint8Array(prevRecord.bytes);
+          const ptr = Module._malloc(restoreBytes.length);
+          if (ptr) {
+            try {
+              Module.HEAPU8.set(restoreBytes, ptr);
+              Module._load_dat_bulk(restoreAddr, ptr, restoreBytes.length);
+            } finally {
+              Module._free(ptr);
+            }
+            appendLog(`[IDB_RESTORE_INJECT] ${restoreBytes.length} bytes -> 0x${restoreAddr.toString(16)}`);
+          }
+        }
+
+        view.phase = "EXEC";
+        view.bannerText = "EXECUTING _fn_translated(0)...";
+        drawCanvasGui(canvas, view);
+
+        const ecxIn = 0;
+        const ret = Module._fn_translated(ecxIn);
+        const retHex = `0x${(ret >>> 0).toString(16)}`;
+
+        view.phase = "DONE";
+        view.retText = `${ret} (${retHex})`;
+        view.bannerText = "EXECUTION FINISHED";
+        appendLog(`[RUN] _fn_translated(${ecxIn}) -> ${ret} (${retHex})`);
+
+        if (typeof Module._dump_stub_stats === "function") {
+          Module._dump_stub_stats();
+        }
+
+        if (pendingSaveTasks.length > 0) {
+          await Promise.allSettled(pendingSaveTasks);
+        }
+
+        const hex = formatHexRows(Module);
+        view.memHexRow1 = hex.row1;
+        view.memHexRow2 = hex.row2;
+        drawCanvasGui(canvas, view);
+      } catch (err) {
+        view.phase = "ERROR";
+        view.isError = true;
+        view.bannerText = "ERROR OCCURRED";
+        drawCanvasGui(canvas, view);
+        appendLog("[ERR] " + (err && err.stack ? err.stack : err));
+      }
+    })();
+  </script>
+</body>
+</html>
