@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Wasm Real Memory Canvas + IndexedDB Runner</title>
+  <title>Wasm Real Memory Pixel Mode & Address Probe</title>
   <style>
     * {
       box-sizing: border-box;
@@ -16,7 +16,7 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
     .wrap {
-      max-width: 1040px;
+      max-width: 1080px;
       margin: 0 auto;
     }
     canvas {
@@ -38,7 +38,7 @@
       color: #cbd5e1;
       font-size: 12px;
       line-height: 1.45;
-      max-height: 440px;
+      max-height: 480px;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-all;
@@ -56,6 +56,8 @@
     const DB_NAME = "wasm_game_bridge_db";
     const STORE_NAME = "bridge_saves";
     const SAVE_RECORD_KEY = "auto_save_slot_1";
+
+    const PIXEL_MODES = ["1B_GRAY", "4B_RGBA", "4B_BGRA", "2B_565"];
 
     const DAT_SOURCES = [
       { url: "./dat_dump.bin", dstAddr: 0x06a000, offset: 0x00000, maxBytes: 0x0c000, label: ".rdata" },
@@ -127,28 +129,70 @@
       return 0;
     }
 
-    // 0x002d7450 周辺に現れた 640x480 構造体の値や実メモリ領域をそのまま読み出す
-    function inspectRealMemory(Module) {
+    function decodePixelsByMode(Module, bufAddr, width, height, mode) {
+      const pixelCount = width * height;
+      const rgba = new Uint8ClampedArray(pixelCount * 4);
+      if (typeof Module._bridge_read_u8 !== "function") {
+        return rgba;
+      }
+
+      if (mode === "1B_GRAY") {
+        for (let i = 0; i < pixelCount; i++) {
+          const v = Module._bridge_read_u8((bufAddr + i) >>> 0) & 0xff;
+          const o = i * 4;
+          rgba[o] = v;
+          rgba[o + 1] = v;
+          rgba[o + 2] = v;
+          rgba[o + 3] = 255;
+        }
+      } else if (mode === "4B_RGBA") {
+        for (let i = 0; i < pixelCount; i++) {
+          const base = (bufAddr + i * 4) >>> 0;
+          const o = i * 4;
+          rgba[o] = Module._bridge_read_u8(base) & 0xff;
+          rgba[o + 1] = Module._bridge_read_u8((base + 1) >>> 0) & 0xff;
+          rgba[o + 2] = Module._bridge_read_u8((base + 2) >>> 0) & 0xff;
+          rgba[o + 3] = 255;
+        }
+      } else if (mode === "4B_BGRA") {
+        for (let i = 0; i < pixelCount; i++) {
+          const base = (bufAddr + i * 4) >>> 0;
+          const o = i * 4;
+          rgba[o] = Module._bridge_read_u8((base + 2) >>> 0) & 0xff;
+          rgba[o + 1] = Module._bridge_read_u8((base + 1) >>> 0) & 0xff;
+          rgba[o + 2] = Module._bridge_read_u8(base) & 0xff;
+          rgba[o + 3] = 255;
+        }
+      } else if (mode === "2B_565") {
+        for (let i = 0; i < pixelCount; i++) {
+          const base = (bufAddr + i * 2) >>> 0;
+          const lo = Module._bridge_read_u8(base) & 0xff;
+          const hi = Module._bridge_read_u8((base + 1) >>> 0) & 0xff;
+          const raw16 = (lo | (hi << 8)) & 0xffff;
+          const r5 = (raw16 >> 11) & 0x1f;
+          const g6 = (raw16 >> 5) & 0x3f;
+          const b5 = raw16 & 0x1f;
+          const o = i * 4;
+          rgba[o] = (r5 * 255) / 31;
+          rgba[o + 1] = (g6 * 255) / 63;
+          rgba[o + 2] = (b5 * 255) / 31;
+          rgba[o + 3] = 255;
+        }
+      }
+
+      return rgba;
+    }
+
+    function inspectRealMemory(Module, pixelMode) {
       const structBase = 0x002d7450;
       const ptrVal = readU32FromBridge(Module, structBase);
       const widthVal = readU32FromBridge(Module, structBase + 0x08);
       const heightVal = readU32FromBridge(Module, structBase + 0x0c);
 
-      // バッファ候補アドレス：ptrVal が有効範囲ならそこ、そうでなければ 0x002d7450 以降を見る
       const bufAddr = (ptrVal > 0 && ptrVal < 0x0f00000) ? ptrVal : (structBase + 0x10);
-      const pixelCount = 640 * 480;
-      const rgba = new Uint8ClampedArray(pixelCount * 4);
-
-      if (typeof Module._bridge_read_u8 === "function") {
-        for (let i = 0; i < pixelCount; i++) {
-          const v0 = Module._bridge_read_u8((bufAddr + i) >>> 0) & 0xff;
-          const dst = i * 4;
-          rgba[dst] = v0;
-          rgba[dst + 1] = v0;
-          rgba[dst + 2] = v0;
-          rgba[dst + 3] = 255;
-        }
-      }
+      const w = 640;
+      const h = 480;
+      const rgba = decodePixelsByMode(Module, bufAddr, w, h, pixelMode);
 
       return {
         structBase,
@@ -173,33 +217,41 @@
         ctx.fillRect(0, 0, w, h);
       }
 
-      // 右上に最小限の FPS 切り替え（30 / 60）と実メモリ構造体情報を表示
-      const boxW = 196;
-      const boxH = 112;
+      const boxW = 216;
+      const boxH = 148;
       const boxX = w - boxW - 10;
       const boxY = 10;
 
-      ctx.fillStyle = "rgba(8, 12, 20, 0.85)";
+      ctx.fillStyle = "rgba(8, 12, 20, 0.88)";
       ctx.fillRect(boxX, boxY, boxW, boxH);
       ctx.strokeStyle = "#38bdf8";
       ctx.lineWidth = 1;
       ctx.strokeRect(boxX, boxY, boxW, boxH);
 
-      const btn30 = { x: boxX + 10, y: boxY + 8, w: 82, h: 22 };
-      const btn60 = { x: boxX + 102, y: boxY + 8, w: 84, h: 22 };
+      const btn30 = { x: boxX + 8, y: boxY + 8, w: 64, h: 22 };
+      const btn60 = { x: boxX + 76, y: boxY + 8, w: 64, h: 22 };
+      const btnMode = { x: boxX + 8, y: boxY + 34, w: boxW - 16, h: 22 };
       hitboxes.fps30 = btn30;
       hitboxes.fps60 = btn60;
+      hitboxes.modeBtn = btnMode;
 
       ctx.fillStyle = view.targetFps === 30 ? "#0284c7" : "#1e293b";
       ctx.fillRect(btn30.x, btn30.y, btn30.w, btn30.h);
       ctx.fillStyle = "#ffffff";
       ctx.font = "11px monospace";
-      ctx.fillText("30 FPS", btn30.x + 18, btn30.y + 15);
+      ctx.fillText("30 FPS", btn30.x + 11, btn30.y + 15);
 
       ctx.fillStyle = view.targetFps === 60 ? "#0284c7" : "#1e293b";
       ctx.fillRect(btn60.x, btn60.y, btn60.w, btn60.h);
       ctx.fillStyle = "#ffffff";
-      ctx.fillText("60 FPS", btn60.x + 18, btn60.y + 15);
+      ctx.fillText("60 FPS", btn60.x + 11, btn60.y + 15);
+
+      ctx.fillStyle = "#312e81";
+      ctx.fillRect(btnMode.x, btnMode.y, btnMode.w, btnMode.h);
+      ctx.strokeStyle = "#818cf8";
+      ctx.strokeRect(btnMode.x, btnMode.y, btnMode.w, btnMode.h);
+      ctx.fillStyle = "#e0e7ff";
+      ctx.fillText(`MODE: ${view.pixelMode} (P)`, btnMode.x + 10, btnMode.y + 15);
 
       const snap = view.memSnapshot || {
         ptrVal: 0,
@@ -210,10 +262,11 @@
 
       ctx.fillStyle = "#e2e8f0";
       ctx.font = "11px monospace";
-      ctx.fillText(`F:${view.frame} REAL:${view.realFps}fps`, boxX + 10, boxY + 46);
-      ctx.fillText(`W:${snap.widthVal} H:${snap.heightVal}`, boxX + 10, boxY + 62);
-      ctx.fillText(`BUF:0x${(snap.bufAddr >>> 0).toString(16)}`, boxX + 10, boxY + 78);
-      ctx.fillText(`SAVE:${view.saveState}`, boxX + 10, boxY + 94);
+      ctx.fillText(`F:${view.frame} REAL:${view.realFps}fps`, boxX + 10, boxY + 74);
+      ctx.fillText(`W:${snap.widthVal} H:${snap.heightVal}`, boxX + 10, boxY + 90);
+      ctx.fillText(`BUF:0x${(snap.bufAddr >>> 0).toString(16)}`, boxX + 10, boxY + 106);
+      ctx.fillText(`CHG:${view.recentChgCount} EXT:${view.recentExtCount}`, boxX + 10, boxY + 122);
+      ctx.fillText(`SAVE:${view.saveState}`, boxX + 10, boxY + 138);
     }
 
     async function loadDatSources(Module, sources, appendLog) {
@@ -265,7 +318,7 @@
       const logEl = document.getElementById("log");
       const canvas = document.getElementById("gameCanvas");
       const pendingSaveTasks = [];
-      const hitboxes = { fps30: null, fps60: null };
+      const hitboxes = { fps30: null, fps60: null, modeBtn: null };
 
       let suppressVerboseStdout = false;
       let running = true;
@@ -273,11 +326,17 @@
       let lastStepTime = 0;
       let lastFpsMeasureTime = performance.now();
       let framesMeasured = 0;
+      let modeIndex = 0;
+      let chgInFrame = 0;
+      let extInFrame = 0;
 
       const view = {
         frame: 0,
         targetFps: 60,
         realFps: 0,
+        pixelMode: PIXEL_MODES[modeIndex],
+        recentChgCount: 0,
+        recentExtCount: 0,
         saveState: "NONE",
         memSnapshot: null
       };
@@ -288,11 +347,23 @@
         logEl.scrollTop = logEl.scrollHeight;
       };
 
+      const cyclePixelMode = () => {
+        modeIndex = (modeIndex + 1) % PIXEL_MODES.length;
+        view.pixelMode = PIXEL_MODES[modeIndex];
+        appendLog(`[PIXEL_MODE] ${view.pixelMode} に切り替え`);
+        if (view.memSnapshot && typeof ModuleRef !== "undefined" && ModuleRef) {
+          view.memSnapshot = inspectRealMemory(ModuleRef, view.pixelMode);
+        }
+        renderRealMemoryToCanvas(canvas, view, hitboxes);
+      };
+
       const setTargetFps = (fps) => {
         view.targetFps = (fps === 30) ? 30 : 60;
         appendLog(`[FPS_MODE] ターゲットFPSを ${view.targetFps} FPS に変更`);
         renderRealMemoryToCanvas(canvas, view, hitboxes);
       };
+
+      let ModuleRef = null;
 
       canvas.addEventListener("click", (ev) => {
         const rect = canvas.getBoundingClientRect();
@@ -306,12 +377,18 @@
           setTargetFps(30);
         } else if (inside(hitboxes.fps60)) {
           setTargetFps(60);
+        } else if (inside(hitboxes.modeBtn)) {
+          cyclePixelMode();
+        } else {
+          cyclePixelMode();
         }
       });
 
       window.addEventListener("keydown", (ev) => {
         if (ev.code === "KeyF") {
           setTargetFps(view.targetFps === 60 ? 30 : 60);
+        } else if (ev.code === "KeyP") {
+          cyclePixelMode();
         }
       });
 
@@ -319,10 +396,16 @@
 
       try {
         logEl.textContent = "[INIT] createModule() 読み込み開始";
-        let ModuleRef = null;
 
         const Module = await createModule({
           print: (text) => {
+            if (text.includes("[MEM_CHG")) {
+              chgInFrame++;
+            }
+            if (text.includes("[EXT_CALL")) {
+              extInFrame++;
+            }
+
             const m = text.match(/\[BRIDGE_SAVE\]\s+addr=(0x[0-9a-fA-F]+)\s+len=(\d+)\s+reason=(\S+)/);
             if (m && ModuleRef) {
               const addr = parseInt(m[1], 16) >>> 0;
@@ -347,7 +430,14 @@
               }
             }
 
-            if (!suppressVerboseStdout || text.startsWith("[STUB_STATS]") || text.startsWith("[BRIDGE_SAVE]")) {
+            const interesting =
+              text.startsWith("[STUB_STATS]") ||
+              text.startsWith("[BRIDGE_SAVE]") ||
+              text.includes("0x002d7") ||
+              text.includes("0x0007ff") ||
+              text.includes("[EXT_CALL");
+
+            if (!suppressVerboseStdout || (interesting && frameCount <= 3)) {
               appendLog("[C_STDOUT] " + text);
             }
           },
@@ -397,6 +487,9 @@
             try {
               frameCount++;
               framesMeasured++;
+              chgInFrame = 0;
+              extInFrame = 0;
+
               if (now - lastFpsMeasureTime >= 500) {
                 view.realFps = Math.round((framesMeasured * 1000) / (now - lastFpsMeasureTime));
                 lastFpsMeasureTime = now;
@@ -413,12 +506,14 @@
               }
 
               view.frame = frameCount;
-              view.memSnapshot = inspectRealMemory(Module);
+              view.recentChgCount = chgInFrame;
+              view.recentExtCount = extInFrame;
+              view.memSnapshot = inspectRealMemory(Module, view.pixelMode);
               renderRealMemoryToCanvas(canvas, view, hitboxes);
 
               if (frameCount === 1) {
                 appendLog(
-                  `[RAF_FRAME_1] ret=${ret} w=${view.memSnapshot.widthVal} h=${view.memSnapshot.heightVal} buf=0x${view.memSnapshot.bufAddr.toString(16)}`
+                  `[RAF_FRAME_1] ret=${ret} w=${view.memSnapshot.widthVal} h=${view.memSnapshot.heightVal} buf=0x${view.memSnapshot.bufAddr.toString(16)} mode=${view.pixelMode}`
                 );
               }
             } catch (loopErr) {
@@ -431,7 +526,7 @@
           requestAnimationFrame(stepFrame);
         };
 
-        appendLog("[RAF_START] 実メモリ描画ループ開始（30/60 FPS 選択可能）");
+        appendLog("[RAF_START] ピクセルモード切替(P)＆監視ログ開始");
         requestAnimationFrame(stepFrame);
       } catch (err) {
         appendLog("[ERR] " + (err && err.stack ? err.stack : err));
