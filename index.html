@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Wasm Real Memory Buffer Candidate Switcher</title>
+  <title>Wasm Real Memory NEW_MEM_CHG Buffer Probe</title>
   <style>
     * {
       box-sizing: border-box;
@@ -59,20 +59,27 @@
 
     const PIXEL_MODES = ["1B_GRAY", "4B_RGBA", "4B_BGRA", "2B_565"];
 
-    // 0x2d7460 以外の候補番地リスト（null は 0x2d7450 構造体／ポインタ自動判定）
+    // NEW_MEM_CHG に出た番地や主要領域を並べた候補リスト
     const BUF_CANDIDATES = [
-      { label: "AUTO(0x2d7460)", addr: null },
-      { label: "ZERO(0x000000)",   addr: 0x000000 },
-      { label: "STK(0x0007ffc0)",  addr: 0x0007ffc0 },
-      { label: "RDATA(0x06a000)",  addr: 0x06a000 },
-      { label: "DATA(0x076000)",   addr: 0x076000 },
-      { label: "SCORE(0x300000)",  addr: 0x300000 },
-      { label: "MD(0x320000)",     addr: 0x320000 },
-      { label: "IN(0x380000)",     addr: 0x380000 },
-      { label: "CM(0x460000)",     addr: 0x460000 },
-      { label: "TL(0x560000)",     addr: 0x560000 },
-      { label: "ED(0x680000)",     addr: 0x680000 },
-      { label: "ST(0x880000)",     addr: 0x880000 },
+      { label: "AUTO(0x2d7460)",     addr: null },
+      { label: "CHG(0x32ac84)",      addr: 0x0032ac84 },
+      { label: "CHG(0x32a10c)",      addr: 0x0032a10c },
+      { label: "CHG(0x329bc5)",      addr: 0x00329bc5 },
+      { label: "CHG(0x32b1d1)",      addr: 0x0032b1d1 },
+      { label: "CHG(0x2fd7f8)",      addr: 0x002fd7f8 },
+      { label: "CHG(0x2ee9f8)",      addr: 0x002ee9f8 },
+      { label: "CHG(0x2c9d78)",      addr: 0x002c9d78 },
+      { label: "ZERO(0x000000)",     addr: 0x000000 },
+      { label: "STK(0x0007ffc0)",    addr: 0x0007ffc0 },
+      { label: "RDATA(0x06a000)",    addr: 0x06a000 },
+      { label: "DATA(0x076000)",     addr: 0x076000 },
+      { label: "SCORE(0x300000)",    addr: 0x300000 },
+      { label: "MD(0x320000)",       addr: 0x320000 },
+      { label: "IN(0x380000)",       addr: 0x380000 },
+      { label: "CM(0x460000)",       addr: 0x460000 },
+      { label: "TL(0x560000)",       addr: 0x560000 },
+      { label: "ED(0x680000)",       addr: 0x680000 },
+      { label: "ST(0x880000)",       addr: 0x880000 },
     ];
 
     const DAT_SOURCES = [
@@ -653,7 +660,7 @@
           requestAnimationFrame(stepFrame);
         };
 
-        appendLog("[RAF_START] 候補番地切替(B)＆画面・ログ表示ループ開始");
+        appendLog("[RAF_START] NEW_MEM_CHG 番地候補切替ループ開始");
         requestAnimationFrame(stepFrame);
       } catch (err) {
         appendLog("[ERR] " + (err && err.stack ? err.stack : err));
