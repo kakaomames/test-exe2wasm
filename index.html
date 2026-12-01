@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Wasm Real Memory NEW_MEM_CHG Buffer Probe</title>
+  <title>Wasm MEM_LOAD Address Probe + DAT Check</title>
   <style>
     * {
       box-sizing: border-box;
@@ -59,7 +59,6 @@
 
     const PIXEL_MODES = ["1B_GRAY", "4B_RGBA", "4B_BGRA", "2B_565"];
 
-    // NEW_MEM_CHG に出た番地や主要領域を並べた候補リスト
     const BUF_CANDIDATES = [
       { label: "AUTO(0x2d7460)",     addr: null },
       { label: "CHG(0x32ac84)",      addr: 0x0032ac84 },
@@ -93,6 +92,17 @@
       { url: "./ED.dat",       dstAddr: 0x680000, offset: 0,       maxBytes: null,    label: "ED.dat" },
       { url: "./ST.dat",       dstAddr: 0x880000, offset: 0,       maxBytes: null,    label: "ST.dat" },
     ];
+
+    function classifyDatZone(addrNum) {
+      for (const d of DAT_SOURCES) {
+        const start = d.dstAddr >>> 0;
+        const end = (d.maxBytes ? start + d.maxBytes : start + 0x100000) >>> 0;
+        if (addrNum >= start && addrNum < end) {
+          return d.label;
+        }
+      }
+      return "OTHER";
+    }
 
     function openBridgeDb() {
       return new Promise((resolve, reject) => {
@@ -357,7 +367,9 @@
 
       const memAggMap = new Map();
       const extAggMap = new Map();
+      const loadZoneCounts = new Map();
       let lastFlushTime = performance.now();
+      let earlyLoadLinesPrinted = 0;
 
       let running = true;
       let frameCount = 0;
@@ -416,6 +428,15 @@
         }
         if (extParts.length > 0) {
           appendLog(`[AGG_EXT] ${extParts.join(" | ")}`);
+        }
+
+        if (loadZoneCounts.size > 0) {
+          const zParts = [];
+          for (const [zone, cnt] of loadZoneCounts.entries()) {
+            zParts.push(`${zone}:x${cnt}`);
+          }
+          loadZoneCounts.clear();
+          appendLog(`[LOAD_ZONES] ${zParts.join(" | ")}`);
         }
       };
 
@@ -491,6 +512,24 @@
 
         const Module = await createModule({
           print: (text) => {
+            // MEM_LOAD / FP_LOAD の読み出し先番地を領域ごとに集計＆序盤数件だけ直接表示
+            const mLoad = text.match(/\[(?:MEM_LOAD|FP_LOAD)[^\]]*\]\s+addr=(0x[0-9a-fA-F]+)/);
+            if (mLoad) {
+              const addrNum = parseInt(mLoad[1], 16) >>> 0;
+              const zone = classifyDatZone(addrNum);
+              loadZoneCounts.set(zone, (loadZoneCounts.get(zone) || 0) + 1);
+
+              if (frameCount <= 3 && earlyLoadLinesPrinted < 40) {
+                earlyLoadLinesPrinted++;
+                appendLog(`[EARLY_LOAD] ${mLoad[1]} zone=${zone}`);
+              }
+              return;
+            }
+
+            if (text.startsWith("[FP_STORE")) {
+              return;
+            }
+
             const mChg = text.match(/\[MEM_CHG[^\]]*\]\s+addr=(0x[0-9a-fA-F]+):\s+\S+\s+->\s+(\S+)/);
             if (mChg) {
               chgInFrame++;
@@ -567,10 +606,6 @@
               if (frameCount === 1) {
                 appendLog("[C_STDOUT] " + text);
               }
-              return;
-            }
-
-            if (text.startsWith("[MEM_LOAD") || text.startsWith("[FP_LOAD") || text.startsWith("[FP_STORE")) {
               return;
             }
 
@@ -660,7 +695,7 @@
           requestAnimationFrame(stepFrame);
         };
 
-        appendLog("[RAF_START] NEW_MEM_CHG 番地候補切替ループ開始");
+        appendLog("[RAF_START] MEM_LOAD 番地照合ループ開始");
         requestAnimationFrame(stepFrame);
       } catch (err) {
         appendLog("[ERR] " + (err && err.stack ? err.stack : err));
