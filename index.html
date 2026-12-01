@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Wasm Game Canvas + IndexedDB Bridge Runner</title>
+  <title>Wasm Game Canvas rAF Loop Runner</title>
   <style>
     * {
       box-sizing: border-box;
@@ -111,6 +111,19 @@
       return out;
     }
 
+    function formatHexRows(Module) {
+      if (typeof Module._bridge_read_u8 !== "function") {
+        return { row1: "", row2: "" };
+      }
+      const p1 = [];
+      const p2 = [];
+      for (let i = 0; i < 16; i++) {
+        p1.push(Module._bridge_read_u8(i).toString(16).padStart(2, "0"));
+        p2.push(Module._bridge_read_u8(16 + i).toString(16).padStart(2, "0"));
+      }
+      return { row1: p1.join(" "), row2: p2.join(" ") };
+    }
+
     function drawCanvasGui(canvas, view) {
       const ctx = canvas.getContext("2d");
       ctx.fillStyle = "#05080f";
@@ -128,22 +141,29 @@
 
       ctx.fillStyle = "#7dd3fc";
       ctx.font = "16px monospace";
-      ctx.fillText("GAME SCREEN (CANVAS)", 36, 50);
+      ctx.fillText("GAME SCREEN (rAF LOOP)", 36, 50);
 
       ctx.fillStyle = "#e2e8f0";
       ctx.font = "13px monospace";
-      ctx.fillText(`PHASE : ${view.phase}`, 36, 82);
+      ctx.fillText(`FRAME : ${view.frame}`, 36, 82);
+      ctx.fillText(`FPS   : ${view.fps}`, 180, 82);
       ctx.fillText(`RET   : ${view.retText}`, 36, 106);
       ctx.fillText(`STATS : ${view.statsText}`, 36, 130);
 
-      // メモリ先頭バイナリの簡易ビュー（0x000000..0x00007f）
+      // 毎フレーム動くインジケータバー（ループ生存確認用）
+      const barW = 372;
+      const pulseX = 36 + ((view.frame * 6) % Math.max(1, barW - 24));
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(36, 146, barW, 14);
+      ctx.fillStyle = "#38bdf8";
+      ctx.fillRect(pulseX, 146, 24, 14);
+
+      // メモリ先頭バイナリ表示
       ctx.fillStyle = "#94a3b8";
-      ctx.fillText("MEM[0x000000..0x00002f]:", 36, 170);
+      ctx.fillText("MEM[0x000000..0x00001f]:", 36, 184);
       ctx.fillStyle = "#a5f3fc";
-      const line1 = view.memHexRow1 || "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
-      const line2 = view.memHexRow2 || "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
-      ctx.fillText(line1, 36, 192);
-      ctx.fillText(line2, 36, 212);
+      ctx.fillText(view.memHexRow1 || "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", 36, 206);
+      ctx.fillText(view.memHexRow2 || "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", 36, 226);
 
       // 内部セーブ状態パネル（右側）
       ctx.strokeStyle = "#475569";
@@ -167,19 +187,6 @@
       ctx.fillStyle = "#ffffff";
       ctx.font = "12px monospace";
       ctx.fillText(view.bannerText, 46, canvas.height - 41);
-    }
-
-    function formatHexRows(Module) {
-      if (typeof Module._bridge_read_u8 !== "function") {
-        return { row1: "", row2: "" };
-      }
-      const p1 = [];
-      const p2 = [];
-      for (let i = 0; i < 16; i++) {
-        p1.push(Module._bridge_read_u8(i).toString(16).padStart(2, "0"));
-        p2.push(Module._bridge_read_u8(16 + i).toString(16).padStart(2, "0"));
-      }
-      return { row1: p1.join(" "), row2: p2.join(" ") };
     }
 
     async function loadDatSources(Module, sources, appendLog) {
@@ -231,9 +238,15 @@
       const logEl = document.getElementById("log");
       const canvas = document.getElementById("gameCanvas");
       const pendingSaveTasks = [];
+      let suppressVerboseStdout = false;
+      let running = true;
+      let frameCount = 0;
+      let lastFpsTime = performance.now();
+      let framesSinceFps = 0;
 
       const view = {
-        phase: "INIT",
+        frame: 0,
+        fps: 0,
         retText: "-",
         statsText: "-",
         saveState: "NONE",
@@ -261,22 +274,15 @@
 
         const Module = await createModule({
           print: (text) => {
-            appendLog("[C_STDOUT] " + text);
             if (text.startsWith("[STUB_STATS]")) {
               view.statsText = text.replace("[STUB_STATS]", "").trim();
-              if (ModuleRef) {
-                const hex = formatHexRows(ModuleRef);
-                view.memHexRow1 = hex.row1;
-                view.memHexRow2 = hex.row2;
-              }
-              drawCanvasGui(canvas, view);
             }
 
-            const m = text.match(/\[BRIDGE_SAVE\]\s+addr=(0x[0-9a-fA-F]+)\s+len=(\d+)\s+tag=(\S+)/);
+            const m = text.match(/\[BRIDGE_SAVE\]\s+addr=(0x[0-9a-fA-F]+)\s+len=(\d+)\s+reason=(\S+)/);
             if (m && ModuleRef) {
               const addr = parseInt(m[1], 16) >>> 0;
               const len = parseInt(m[2], 10) >>> 0;
-              const tag = m[3];
+              const reason = m[3];
               const bytes = readBytesFromBridge(ModuleRef, addr, len);
               const savedAt = new Date().toLocaleTimeString("ja-JP");
 
@@ -284,21 +290,24 @@
               view.saveAddr = `0x${addr.toString(16)}`;
               view.saveLen = `${len}B`;
               view.saveTime = savedAt;
-              view.saveTag = tag;
-              drawCanvasGui(canvas, view);
+              view.saveTag = reason;
 
-              const task = idbPut(SAVE_RECORD_KEY, {
-                addr,
-                len,
-                tag,
-                savedAt,
-                bytes
-              }).then(() => {
-                appendLog(`[IDB_BRIDGE_STORED] key=${SAVE_RECORD_KEY} addr=0x${addr.toString(16)} len=${len} (${savedAt})`);
-              }).catch((e) => {
-                appendLog(`[IDB_BRIDGE_ERR] ${e && e.message ? e.message : e}`);
-              });
-              pendingSaveTasks.push(task);
+              if (pendingSaveTasks.length < 32) {
+                const task = idbPut(SAVE_RECORD_KEY, {
+                  addr,
+                  len,
+                  reason,
+                  savedAt,
+                  bytes
+                }).catch((e) => {
+                  appendLog(`[IDB_BRIDGE_ERR] ${e && e.message ? e.message : e}`);
+                });
+                pendingSaveTasks.push(task);
+              }
+            }
+
+            if (!suppressVerboseStdout || text.startsWith("[STUB_STATS]") || text.startsWith("[BRIDGE_SAVE]")) {
+              appendLog("[C_STDOUT] " + text);
             }
           },
           printErr: (text) => {
@@ -315,7 +324,7 @@
           view.saveAddr = `0x${(prevRecord.addr >>> 0).toString(16)}`;
           view.saveLen = `${prevRecord.bytes.length}B`;
           view.saveTime = prevRecord.savedAt || "PREV";
-          view.saveTag = prevRecord.tag || "idb";
+          view.saveTag = prevRecord.reason || "idb";
           appendLog(`[IDB_PREV_FOUND] ${prevRecord.bytes.length} bytes at 0x${(prevRecord.addr >>> 0).toString(16)}`);
         }
         drawCanvasGui(canvas, view);
@@ -340,35 +349,60 @@
           }
         }
 
-        view.phase = "EXEC";
-        view.bannerText = "EXECUTING _fn_translated(0)...";
-        drawCanvasGui(canvas, view);
+        // 1フレーム目は詳細ログを出し、2フレーム目以降は毎フレームのログ洪水防止のために間引くぞ
+        const stepFrame = (now) => {
+          if (!running) {
+            return;
+          }
+          try {
+            frameCount++;
+            framesSinceFps++;
+            if (now - lastFpsTime >= 500) {
+              view.fps = Math.round((framesSinceFps * 1000) / (now - lastFpsTime));
+              lastFpsTime = now;
+              framesSinceFps = 0;
+            }
 
-        const ecxIn = 0;
-        const ret = Module._fn_translated(ecxIn);
-        const retHex = `0x${(ret >>> 0).toString(16)}`;
+            if (frameCount > 1) {
+              suppressVerboseStdout = true;
+            }
 
-        view.phase = "DONE";
-        view.retText = `${ret} (${retHex})`;
-        view.bannerText = "EXECUTION FINISHED";
-        appendLog(`[RUN] _fn_translated(${ecxIn}) -> ${ret} (${retHex})`);
+            const ecxIn = 0;
+            const ret = Module._fn_translated(ecxIn);
+            const retHex = `0x${(ret >>> 0).toString(16)}`;
 
-        if (typeof Module._dump_stub_stats === "function") {
-          Module._dump_stub_stats();
-        }
+            if (typeof Module._dump_stub_stats === "function") {
+              Module._dump_stub_stats();
+            }
 
-        if (pendingSaveTasks.length > 0) {
-          await Promise.allSettled(pendingSaveTasks);
-        }
+            const hex = formatHexRows(Module);
+            view.frame = frameCount;
+            view.retText = `${ret} (${retHex})`;
+            view.memHexRow1 = hex.row1;
+            view.memHexRow2 = hex.row2;
+            view.bannerText = `rAF RUNNING (frame=${frameCount})`;
+            drawCanvasGui(canvas, view);
 
-        const hex = formatHexRows(Module);
-        view.memHexRow1 = hex.row1;
-        view.memHexRow2 = hex.row2;
-        drawCanvasGui(canvas, view);
+            if (frameCount === 1) {
+              appendLog(`[RAF_FRAME_1] ret=${ret} (${retHex})`);
+            }
+          } catch (loopErr) {
+            running = false;
+            view.isError = true;
+            view.bannerText = "rAF LOOP ERROR";
+            drawCanvasGui(canvas, view);
+            appendLog("[RAF_ERR] " + (loopErr && loopErr.stack ? loopErr.stack : loopErr));
+            return;
+          }
+
+          requestAnimationFrame(stepFrame);
+        };
+
+        appendLog("[RAF_START] requestAnimationFrame ループ開始");
+        requestAnimationFrame(stepFrame);
       } catch (err) {
-        view.phase = "ERROR";
         view.isError = true;
-        view.bannerText = "ERROR OCCURRED";
+        view.bannerText = "INIT ERROR";
         drawCanvasGui(canvas, view);
         appendLog("[ERR] " + (err && err.stack ? err.stack : err));
       }
