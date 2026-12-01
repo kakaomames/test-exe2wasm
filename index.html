@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Wasm Real Memory Canvas Recovery + Band Probe</title>
+  <title>Wasm Real Memory Probe + Log Copy + Clean Reset</title>
   <style>
     * {
       box-sizing: border-box;
@@ -30,6 +30,34 @@
       cursor: pointer;
       image-rendering: pixelated;
     }
+    .log-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .log-title {
+      font-size: 12px;
+      color: #94a3b8;
+    }
+    .copy-btn {
+      padding: 6px 14px;
+      background: #0284c7;
+      color: #ffffff;
+      border: 1px solid #38bdf8;
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    .copy-btn:hover {
+      background: #0369a1;
+    }
+    .copy-btn:active {
+      transform: translateY(1px);
+    }
     pre {
       margin: 0;
       padding: 12px;
@@ -48,6 +76,10 @@
 <body>
   <div class="wrap">
     <canvas id="gameCanvas" width="640" height="480"></canvas>
+    <div class="log-bar">
+      <span class="log-title">📜 実行ログ</span>
+      <button id="copyLogBtn" class="copy-btn" type="button">📋 ログコピー</button>
+    </div>
     <pre id="log">[BOOT] 起動中...</pre>
   </div>
 
@@ -136,6 +168,42 @@
         req.onsuccess = () => resolve(req.result || null);
         req.onerror = () => reject(req.error);
       });
+    }
+
+    async function copyTextToClipboard(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (!ok) {
+        throw new Error("execCommand('copy') 失敗");
+      }
+    }
+
+    function resetAllBridgeMemory(Module, appendLog) {
+      let didReset = false;
+      if (typeof Module._reset_mem_and_stats === "function") {
+        Module._reset_mem_and_stats();
+        didReset = true;
+        appendLog("🧹 [MEM_CLEAR] _reset_mem_and_stats() でブリッジメモリと統計を初期化完了！");
+      }
+      if (typeof Module._bridge_clear_mem === "function") {
+        Module._bridge_clear_mem();
+        didReset = true;
+        appendLog("🧹 [MEM_CLEAR] _bridge_clear_mem() で追加メモリ領域を初期化完了！");
+      }
+      if (!didReset) {
+        appendLog("⚠️ [MEM_CLEAR] リセット関数が見つからないため、そのまま DAT 読み込みへ進みます");
+      }
     }
 
     function readBytesFromBridge(Module, startAddr, length) {
@@ -367,15 +435,16 @@
             Module._free(ptr);
           }
 
-          appendLog(`[DAT_OK] ${item.label} ${slice.length} bytes -> 0x${item.dstAddr.toString(16)}`);
+          appendLog(`📦 [DAT_OK] ${item.label} ${slice.length} bytes -> 0x${item.dstAddr.toString(16)}`);
         } catch (err) {
-          appendLog(`[DAT_SKIP] ${item.label}: ${err.message}`);
+          appendLog(`⏭️ [DAT_SKIP] ${item.label}: ${err.message}`);
         }
       }
     }
 
     (async () => {
       const logEl = document.getElementById("log");
+      const copyLogBtn = document.getElementById("copyLogBtn");
       const canvas = document.getElementById("gameCanvas");
       const pendingSaveTasks = [];
       const hitboxes = { fps30: null, fps60: null, modeBtn: null, addrBtn: null };
@@ -416,6 +485,19 @@
         logEl.textContent += "\n" + line;
         logEl.scrollTop = logEl.scrollHeight;
       };
+
+      copyLogBtn.addEventListener("click", async () => {
+        try {
+          await copyTextToClipboard(logEl.textContent || "");
+          const prevLabel = copyLogBtn.textContent;
+          copyLogBtn.textContent = "✅ コピー完了！";
+          setTimeout(() => {
+            copyLogBtn.textContent = prevLabel;
+          }, 1500);
+        } catch (err) {
+          appendLog("❌ [COPY_ERR] " + (err && err.message ? err.message : err));
+        }
+      });
 
       const flushAggregatedLogs = (now, force = false) => {
         if (!force && now - lastFlushTime < 1000) {
@@ -483,19 +565,19 @@
         const actualAddrHex = view.memSnapshot
           ? `0x${(view.memSnapshot.bufAddr >>> 0).toString(16)}`
           : (typeof cand.addr === "number" ? `0x${(cand.addr >>> 0).toString(16)}` : "AUTO");
-        appendLog(`[BUF_ADDR] ${cand.label} -> 参照中=${actualAddrHex} nz=${view.memSnapshot ? view.memSnapshot.nonZeroCount : 0}`);
+        appendLog(`🎯 [BUF_ADDR] ${cand.label} -> 参照中=${actualAddrHex} nz=${view.memSnapshot ? view.memSnapshot.nonZeroCount : 0}`);
       };
 
       const cyclePixelMode = () => {
         modeIndex = (modeIndex + 1) % PIXEL_MODES.length;
         view.pixelMode = PIXEL_MODES[modeIndex];
-        appendLog(`[PIXEL_MODE] ${view.pixelMode} に切り替え`);
+        appendLog(`🎨 [PIXEL_MODE] ${view.pixelMode} に切り替え`);
         refreshSnapshotAndDraw();
       };
 
       const setTargetFps = (fps) => {
         view.targetFps = (fps === 30) ? 30 : 60;
-        appendLog(`[FPS_MODE] ターゲットFPSを ${view.targetFps} FPS に変更`);
+        appendLog(`⚡ [FPS_MODE] ターゲットFPSを ${view.targetFps} FPS に変更`);
         renderRealMemoryToCanvas(canvas, view, hitboxes);
       };
 
@@ -532,13 +614,13 @@
 
       window.addEventListener("error", (ev) => {
         view.lastErr = ev.message || "WINDOW_ERR";
-        appendLog("[WIN_ERR] " + (ev.message || ev));
+        appendLog("❌ [WIN_ERR] " + (ev.message || ev));
       });
 
       renderRealMemoryToCanvas(canvas, view, hitboxes);
 
       try {
-        logEl.textContent = "[INIT] createModule() 読み込み開始";
+        logEl.textContent = "🚀 [INIT] createModule() 読み込み開始";
 
         const Module = await createModule({
           print: (text) => {
@@ -621,7 +703,7 @@
                   savedAt,
                   bytes
                 }).catch((e) => {
-                  appendLog(`[IDB_BRIDGE_ERR] ${e && e.message ? e.message : e}`);
+                  appendLog(`❌ [IDB_BRIDGE_ERR] ${e && e.message ? e.message : e}`);
                 });
                 pendingSaveTasks.push(task);
               }
@@ -636,22 +718,22 @@
           },
           printErr: (text) => {
             view.lastErr = text.slice(0, 32);
-            appendLog("[C_STDERR] " + text);
+            appendLog("❌ [C_STDERR] " + text);
           }
         });
 
         ModuleRef = Module;
-        appendLog("[INIT] Wasm 初期化完了");
+        appendLog("✅ [INIT] Wasm 初期化完了");
+
+        // 最初に全メモリを初期化してから、DATと保存データを順番に読み込むぞ！🧹📦
+        resetAllBridgeMemory(Module, appendLog);
 
         const prevRecord = await idbGet(SAVE_RECORD_KEY);
         if (prevRecord && prevRecord.bytes) {
           view.saveState = `LOADED(${prevRecord.savedAt || "PREV"})`;
-          appendLog(`[IDB_PREV_FOUND] ${prevRecord.bytes.length} bytes at 0x${(prevRecord.addr >>> 0).toString(16)}`);
+          appendLog(`💾 [IDB_PREV_FOUND] ${prevRecord.bytes.length} bytes at 0x${(prevRecord.addr >>> 0).toString(16)}`);
         }
 
-        if (typeof Module._reset_mem_and_stats === "function") {
-          Module._reset_mem_and_stats();
-        }
         await loadDatSources(Module, DAT_SOURCES, appendLog);
 
         if (prevRecord && prevRecord.bytes && prevRecord.bytes.length > 0) {
@@ -665,7 +747,7 @@
             } finally {
               Module._free(ptr);
             }
-            appendLog(`[IDB_RESTORE_INJECT] ${restoreBytes.length} bytes -> 0x${restoreAddr.toString(16)}`);
+            appendLog(`♻️ [IDB_RESTORE_INJECT] ${restoreBytes.length} bytes -> 0x${restoreAddr.toString(16)}`);
           }
         }
 
@@ -705,7 +787,7 @@
 
               if (frameCount === 1) {
                 appendLog(
-                  `[RAF_FRAME_1] ret=${ret} cand=${view.bufCandidateLabel} buf=0x${view.memSnapshot.bufAddr.toString(16)} nz=${view.memSnapshot.nonZeroCount} mode=${view.pixelMode}`
+                  `🎬 [RAF_FRAME_1] ret=${ret} cand=${view.bufCandidateLabel} buf=0x${view.memSnapshot.bufAddr.toString(16)} nz=${view.memSnapshot.nonZeroCount} mode=${view.pixelMode}`
                 );
               }
             } catch (loopErr) {
@@ -713,7 +795,7 @@
               view.lastErr = (loopErr && loopErr.message) ? loopErr.message.slice(0, 32) : "LOOP_ERR";
               renderRealMemoryToCanvas(canvas, view, hitboxes);
               flushAggregatedLogs(now, true);
-              appendLog("[RAF_ERR] " + (loopErr && loopErr.stack ? loopErr.stack : loopErr));
+              appendLog("❌ [RAF_ERR] " + (loopErr && loopErr.stack ? loopErr.stack : loopErr));
               return;
             }
           }
@@ -721,12 +803,12 @@
           requestAnimationFrame(stepFrame);
         };
 
-        appendLog("[RAF_START] 真っ暗復旧＋帯域監視ループ開始");
+        appendLog("🏁 [RAF_START] 全メモリ初期化＋読み込み完了、メインループ開始！");
         requestAnimationFrame(stepFrame);
       } catch (err) {
         view.lastErr = (err && err.message) ? err.message.slice(0, 32) : "INIT_ERR";
         renderRealMemoryToCanvas(canvas, view, hitboxes);
-        appendLog("[ERR] " + (err && err.stack ? err.stack : err));
+        appendLog("❌ [ERR] " + (err && err.stack ? err.stack : err));
       }
     })();
   </script>
