@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Wasm Game Canvas rAF Loop Runner</title>
+  <title>Wasm Real Memory Canvas + IndexedDB Runner</title>
   <style>
     * {
       box-sizing: border-box;
@@ -11,12 +11,12 @@
     body {
       margin: 0;
       padding: 16px;
-      background: #0b0f17;
+      background: #090c12;
       color: #e6edf3;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
     .wrap {
-      max-width: 980px;
+      max-width: 1040px;
       margin: 0 auto;
     }
     canvas {
@@ -25,18 +25,20 @@
       max-width: 640px;
       height: auto;
       border: 2px solid #38bdf8;
-      background: #05080f;
+      background: #000000;
       margin-bottom: 14px;
+      cursor: pointer;
+      image-rendering: pixelated;
     }
     pre {
       margin: 0;
       padding: 12px;
-      background: #070b12;
+      background: #060910;
       border: 1px solid #1e293b;
       color: #cbd5e1;
       font-size: 12px;
       line-height: 1.45;
-      max-height: 460px;
+      max-height: 440px;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-all;
@@ -111,82 +113,107 @@
       return out;
     }
 
-    function formatHexRows(Module) {
-      if (typeof Module._bridge_read_u8 !== "function") {
-        return { row1: "", row2: "" };
+    function readU32FromBridge(Module, addr) {
+      if (typeof Module._bridge_read_u32 === "function") {
+        return Module._bridge_read_u32(addr >>> 0) >>> 0;
       }
-      const p1 = [];
-      const p2 = [];
-      for (let i = 0; i < 16; i++) {
-        p1.push(Module._bridge_read_u8(i).toString(16).padStart(2, "0"));
-        p2.push(Module._bridge_read_u8(16 + i).toString(16).padStart(2, "0"));
+      if (typeof Module._bridge_read_u8 === "function") {
+        const b0 = Module._bridge_read_u8(addr >>> 0) & 0xff;
+        const b1 = Module._bridge_read_u8((addr + 1) >>> 0) & 0xff;
+        const b2 = Module._bridge_read_u8((addr + 2) >>> 0) & 0xff;
+        const b3 = Module._bridge_read_u8((addr + 3) >>> 0) & 0xff;
+        return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
       }
-      return { row1: p1.join(" "), row2: p2.join(" ") };
+      return 0;
     }
 
-    function drawCanvasGui(canvas, view) {
+    // 0x002d7450 周辺に現れた 640x480 構造体の値や実メモリ領域をそのまま読み出す
+    function inspectRealMemory(Module) {
+      const structBase = 0x002d7450;
+      const ptrVal = readU32FromBridge(Module, structBase);
+      const widthVal = readU32FromBridge(Module, structBase + 0x08);
+      const heightVal = readU32FromBridge(Module, structBase + 0x0c);
+
+      // バッファ候補アドレス：ptrVal が有効範囲ならそこ、そうでなければ 0x002d7450 以降を見る
+      const bufAddr = (ptrVal > 0 && ptrVal < 0x0f00000) ? ptrVal : (structBase + 0x10);
+      const pixelCount = 640 * 480;
+      const rgba = new Uint8ClampedArray(pixelCount * 4);
+
+      if (typeof Module._bridge_read_u8 === "function") {
+        for (let i = 0; i < pixelCount; i++) {
+          const v0 = Module._bridge_read_u8((bufAddr + i) >>> 0) & 0xff;
+          const dst = i * 4;
+          rgba[dst] = v0;
+          rgba[dst + 1] = v0;
+          rgba[dst + 2] = v0;
+          rgba[dst + 3] = 255;
+        }
+      }
+
+      return {
+        structBase,
+        ptrVal,
+        widthVal,
+        heightVal,
+        bufAddr,
+        rgba
+      };
+    }
+
+    function renderRealMemoryToCanvas(canvas, view, hitboxes) {
       const ctx = canvas.getContext("2d");
-      ctx.fillStyle = "#05080f";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const w = canvas.width;
+      const h = canvas.height;
 
-      // 外枠
+      if (view.memSnapshot && view.memSnapshot.rgba) {
+        const imgData = new ImageData(view.memSnapshot.rgba, w, h);
+        ctx.putImageData(imgData, 0, 0);
+      } else {
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, w, h);
+      }
+
+      // 右上に最小限の FPS 切り替え（30 / 60）と実メモリ構造体情報を表示
+      const boxW = 196;
+      const boxH = 112;
+      const boxX = w - boxW - 10;
+      const boxY = 10;
+
+      ctx.fillStyle = "rgba(8, 12, 20, 0.85)";
+      ctx.fillRect(boxX, boxY, boxW, boxH);
       ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(10, 10, canvas.width - 20, canvas.height - 20);
+      ctx.lineWidth = 1;
+      ctx.strokeRect(boxX, boxY, boxW, boxH);
 
-      // メインゲーム画面エリア
-      ctx.strokeStyle = "#1d4ed8";
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(22, 22, 404, canvas.height - 44);
+      const btn30 = { x: boxX + 10, y: boxY + 8, w: 82, h: 22 };
+      const btn60 = { x: boxX + 102, y: boxY + 8, w: 84, h: 22 };
+      hitboxes.fps30 = btn30;
+      hitboxes.fps60 = btn60;
 
-      ctx.fillStyle = "#7dd3fc";
-      ctx.font = "16px monospace";
-      ctx.fillText("GAME SCREEN (rAF LOOP)", 36, 50);
+      ctx.fillStyle = view.targetFps === 30 ? "#0284c7" : "#1e293b";
+      ctx.fillRect(btn30.x, btn30.y, btn30.w, btn30.h);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "11px monospace";
+      ctx.fillText("30 FPS", btn30.x + 18, btn30.y + 15);
+
+      ctx.fillStyle = view.targetFps === 60 ? "#0284c7" : "#1e293b";
+      ctx.fillRect(btn60.x, btn60.y, btn60.w, btn60.h);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText("60 FPS", btn60.x + 18, btn60.y + 15);
+
+      const snap = view.memSnapshot || {
+        ptrVal: 0,
+        widthVal: 0,
+        heightVal: 0,
+        bufAddr: 0
+      };
 
       ctx.fillStyle = "#e2e8f0";
-      ctx.font = "13px monospace";
-      ctx.fillText(`FRAME : ${view.frame}`, 36, 82);
-      ctx.fillText(`FPS   : ${view.fps}`, 180, 82);
-      ctx.fillText(`RET   : ${view.retText}`, 36, 106);
-      ctx.fillText(`STATS : ${view.statsText}`, 36, 130);
-
-      // 毎フレーム動くインジケータバー（ループ生存確認用）
-      const barW = 372;
-      const pulseX = 36 + ((view.frame * 6) % Math.max(1, barW - 24));
-      ctx.fillStyle = "#0f172a";
-      ctx.fillRect(36, 146, barW, 14);
-      ctx.fillStyle = "#38bdf8";
-      ctx.fillRect(pulseX, 146, 24, 14);
-
-      // メモリ先頭バイナリ表示
-      ctx.fillStyle = "#94a3b8";
-      ctx.fillText("MEM[0x000000..0x00001f]:", 36, 184);
-      ctx.fillStyle = "#a5f3fc";
-      ctx.fillText(view.memHexRow1 || "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", 36, 206);
-      ctx.fillText(view.memHexRow2 || "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", 36, 226);
-
-      // 内部セーブ状態パネル（右側）
-      ctx.strokeStyle = "#475569";
-      ctx.strokeRect(438, 22, 180, canvas.height - 44);
-
-      ctx.fillStyle = "#fbbf24";
-      ctx.font = "14px monospace";
-      ctx.fillText("INTERNAL SAVE", 450, 50);
-
-      ctx.fillStyle = "#cbd5e1";
-      ctx.font = "12px monospace";
-      ctx.fillText(`DB: ${view.saveState}`, 450, 82, 156);
-      ctx.fillText(`ADDR: ${view.saveAddr}`, 450, 106, 156);
-      ctx.fillText(`LEN : ${view.saveLen}`, 450, 130, 156);
-      ctx.fillText(`TIME: ${view.saveTime}`, 450, 154, 156);
-      ctx.fillText(`TAG : ${view.saveTag}`, 450, 178, 156);
-
-      // ステータスバー
-      ctx.fillStyle = view.isError ? "#dc2626" : "#16a34a";
-      ctx.fillRect(36, canvas.height - 56, 376, 22);
-      ctx.fillStyle = "#ffffff";
-      ctx.font = "12px monospace";
-      ctx.fillText(view.bannerText, 46, canvas.height - 41);
+      ctx.font = "11px monospace";
+      ctx.fillText(`F:${view.frame} REAL:${view.realFps}fps`, boxX + 10, boxY + 46);
+      ctx.fillText(`W:${snap.widthVal} H:${snap.heightVal}`, boxX + 10, boxY + 62);
+      ctx.fillText(`BUF:0x${(snap.bufAddr >>> 0).toString(16)}`, boxX + 10, boxY + 78);
+      ctx.fillText(`SAVE:${view.saveState}`, boxX + 10, boxY + 94);
     }
 
     async function loadDatSources(Module, sources, appendLog) {
@@ -238,26 +265,21 @@
       const logEl = document.getElementById("log");
       const canvas = document.getElementById("gameCanvas");
       const pendingSaveTasks = [];
+      const hitboxes = { fps30: null, fps60: null };
+
       let suppressVerboseStdout = false;
       let running = true;
       let frameCount = 0;
-      let lastFpsTime = performance.now();
-      let framesSinceFps = 0;
+      let lastStepTime = 0;
+      let lastFpsMeasureTime = performance.now();
+      let framesMeasured = 0;
 
       const view = {
         frame: 0,
-        fps: 0,
-        retText: "-",
-        statsText: "-",
+        targetFps: 60,
+        realFps: 0,
         saveState: "NONE",
-        saveAddr: "-",
-        saveLen: "-",
-        saveTime: "-",
-        saveTag: "-",
-        memHexRow1: "",
-        memHexRow2: "",
-        bannerText: "INITIALIZING...",
-        isError: false
+        memSnapshot: null
       };
 
       const appendLog = (line) => {
@@ -266,7 +288,34 @@
         logEl.scrollTop = logEl.scrollHeight;
       };
 
-      drawCanvasGui(canvas, view);
+      const setTargetFps = (fps) => {
+        view.targetFps = (fps === 30) ? 30 : 60;
+        appendLog(`[FPS_MODE] ターゲットFPSを ${view.targetFps} FPS に変更`);
+        renderRealMemoryToCanvas(canvas, view, hitboxes);
+      };
+
+      canvas.addEventListener("click", (ev) => {
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = canvas.width / rect.width;
+        const scaleY = canvas.height / rect.height;
+        const cx = (ev.clientX - rect.left) * scaleX;
+        const cy = (ev.clientY - rect.top) * scaleY;
+
+        const inside = (b) => b && cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h;
+        if (inside(hitboxes.fps30)) {
+          setTargetFps(30);
+        } else if (inside(hitboxes.fps60)) {
+          setTargetFps(60);
+        }
+      });
+
+      window.addEventListener("keydown", (ev) => {
+        if (ev.code === "KeyF") {
+          setTargetFps(view.targetFps === 60 ? 30 : 60);
+        }
+      });
+
+      renderRealMemoryToCanvas(canvas, view, hitboxes);
 
       try {
         logEl.textContent = "[INIT] createModule() 読み込み開始";
@@ -274,10 +323,6 @@
 
         const Module = await createModule({
           print: (text) => {
-            if (text.startsWith("[STUB_STATS]")) {
-              view.statsText = text.replace("[STUB_STATS]", "").trim();
-            }
-
             const m = text.match(/\[BRIDGE_SAVE\]\s+addr=(0x[0-9a-fA-F]+)\s+len=(\d+)\s+reason=(\S+)/);
             if (m && ModuleRef) {
               const addr = parseInt(m[1], 16) >>> 0;
@@ -286,11 +331,7 @@
               const bytes = readBytesFromBridge(ModuleRef, addr, len);
               const savedAt = new Date().toLocaleTimeString("ja-JP");
 
-              view.saveState = "SAVED";
-              view.saveAddr = `0x${addr.toString(16)}`;
-              view.saveLen = `${len}B`;
-              view.saveTime = savedAt;
-              view.saveTag = reason;
+              view.saveState = `SAVED(${savedAt})`;
 
               if (pendingSaveTasks.length < 32) {
                 const task = idbPut(SAVE_RECORD_KEY, {
@@ -320,14 +361,9 @@
 
         const prevRecord = await idbGet(SAVE_RECORD_KEY);
         if (prevRecord && prevRecord.bytes) {
-          view.saveState = "LOADED";
-          view.saveAddr = `0x${(prevRecord.addr >>> 0).toString(16)}`;
-          view.saveLen = `${prevRecord.bytes.length}B`;
-          view.saveTime = prevRecord.savedAt || "PREV";
-          view.saveTag = prevRecord.reason || "idb";
+          view.saveState = `LOADED(${prevRecord.savedAt || "PREV"})`;
           appendLog(`[IDB_PREV_FOUND] ${prevRecord.bytes.length} bytes at 0x${(prevRecord.addr >>> 0).toString(16)}`);
         }
-        drawCanvasGui(canvas, view);
 
         if (typeof Module._reset_mem_and_stats === "function") {
           Module._reset_mem_and_stats();
@@ -349,61 +385,55 @@
           }
         }
 
-        // 1フレーム目は詳細ログを出し、2フレーム目以降は毎フレームのログ洪水防止のために間引くぞ
         const stepFrame = (now) => {
           if (!running) {
             return;
           }
-          try {
-            frameCount++;
-            framesSinceFps++;
-            if (now - lastFpsTime >= 500) {
-              view.fps = Math.round((framesSinceFps * 1000) / (now - lastFpsTime));
-              lastFpsTime = now;
-              framesSinceFps = 0;
+
+          const frameIntervalMs = 1000 / view.targetFps;
+          if (lastStepTime === 0 || now - lastStepTime >= frameIntervalMs) {
+            lastStepTime = now - ((now - lastStepTime) % frameIntervalMs);
+
+            try {
+              frameCount++;
+              framesMeasured++;
+              if (now - lastFpsMeasureTime >= 500) {
+                view.realFps = Math.round((framesMeasured * 1000) / (now - lastFpsMeasureTime));
+                lastFpsMeasureTime = now;
+                framesMeasured = 0;
+              }
+
+              if (frameCount > 1) {
+                suppressVerboseStdout = true;
+              }
+
+              const ret = Module._fn_translated(0);
+              if (typeof Module._dump_stub_stats === "function") {
+                Module._dump_stub_stats();
+              }
+
+              view.frame = frameCount;
+              view.memSnapshot = inspectRealMemory(Module);
+              renderRealMemoryToCanvas(canvas, view, hitboxes);
+
+              if (frameCount === 1) {
+                appendLog(
+                  `[RAF_FRAME_1] ret=${ret} w=${view.memSnapshot.widthVal} h=${view.memSnapshot.heightVal} buf=0x${view.memSnapshot.bufAddr.toString(16)}`
+                );
+              }
+            } catch (loopErr) {
+              running = false;
+              appendLog("[RAF_ERR] " + (loopErr && loopErr.stack ? loopErr.stack : loopErr));
+              return;
             }
-
-            if (frameCount > 1) {
-              suppressVerboseStdout = true;
-            }
-
-            const ecxIn = 0;
-            const ret = Module._fn_translated(ecxIn);
-            const retHex = `0x${(ret >>> 0).toString(16)}`;
-
-            if (typeof Module._dump_stub_stats === "function") {
-              Module._dump_stub_stats();
-            }
-
-            const hex = formatHexRows(Module);
-            view.frame = frameCount;
-            view.retText = `${ret} (${retHex})`;
-            view.memHexRow1 = hex.row1;
-            view.memHexRow2 = hex.row2;
-            view.bannerText = `rAF RUNNING (frame=${frameCount})`;
-            drawCanvasGui(canvas, view);
-
-            if (frameCount === 1) {
-              appendLog(`[RAF_FRAME_1] ret=${ret} (${retHex})`);
-            }
-          } catch (loopErr) {
-            running = false;
-            view.isError = true;
-            view.bannerText = "rAF LOOP ERROR";
-            drawCanvasGui(canvas, view);
-            appendLog("[RAF_ERR] " + (loopErr && loopErr.stack ? loopErr.stack : loopErr));
-            return;
           }
 
           requestAnimationFrame(stepFrame);
         };
 
-        appendLog("[RAF_START] requestAnimationFrame ループ開始");
+        appendLog("[RAF_START] 実メモリ描画ループ開始（30/60 FPS 選択可能）");
         requestAnimationFrame(stepFrame);
       } catch (err) {
-        view.isError = true;
-        view.bannerText = "INIT ERROR";
-        drawCanvasGui(canvas, view);
         appendLog("[ERR] " + (err && err.stack ? err.stack : err));
       }
     })();
