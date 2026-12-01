@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Wasm MEM_LOAD Address Probe + DAT Check</title>
+  <title>Wasm Real Memory Canvas Recovery + Band Probe</title>
   <style>
     * {
       box-sizing: border-box;
@@ -38,7 +38,7 @@
       color: #cbd5e1;
       font-size: 12px;
       line-height: 1.45;
-      max-height: 480px;
+      max-height: 460px;
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-all;
@@ -68,7 +68,6 @@
       { label: "CHG(0x2fd7f8)",      addr: 0x002fd7f8 },
       { label: "CHG(0x2ee9f8)",      addr: 0x002ee9f8 },
       { label: "CHG(0x2c9d78)",      addr: 0x002c9d78 },
-      { label: "ZERO(0x000000)",     addr: 0x000000 },
       { label: "STK(0x0007ffc0)",    addr: 0x0007ffc0 },
       { label: "RDATA(0x06a000)",    addr: 0x06a000 },
       { label: "DATA(0x076000)",     addr: 0x076000 },
@@ -79,6 +78,7 @@
       { label: "TL(0x560000)",       addr: 0x560000 },
       { label: "ED(0x680000)",       addr: 0x680000 },
       { label: "ST(0x880000)",       addr: 0x880000 },
+      { label: "ZERO(0x000000)",     addr: 0x000000 },
     ];
 
     const DAT_SOURCES = [
@@ -165,13 +165,16 @@
     function decodePixelsByMode(Module, bufAddr, width, height, mode) {
       const pixelCount = width * height;
       const rgba = new Uint8ClampedArray(pixelCount * 4);
+      let nonZeroCount = 0;
+
       if (typeof Module._bridge_read_u8 !== "function") {
-        return rgba;
+        return { rgba, nonZeroCount: 0 };
       }
 
       if (mode === "1B_GRAY") {
         for (let i = 0; i < pixelCount; i++) {
           const v = Module._bridge_read_u8((bufAddr + i) >>> 0) & 0xff;
+          if (v !== 0) nonZeroCount++;
           const o = i * 4;
           rgba[o] = v;
           rgba[o + 1] = v;
@@ -181,19 +184,27 @@
       } else if (mode === "4B_RGBA") {
         for (let i = 0; i < pixelCount; i++) {
           const base = (bufAddr + i * 4) >>> 0;
+          const r = Module._bridge_read_u8(base) & 0xff;
+          const g = Module._bridge_read_u8((base + 1) >>> 0) & 0xff;
+          const b = Module._bridge_read_u8((base + 2) >>> 0) & 0xff;
+          if ((r | g | b) !== 0) nonZeroCount++;
           const o = i * 4;
-          rgba[o] = Module._bridge_read_u8(base) & 0xff;
-          rgba[o + 1] = Module._bridge_read_u8((base + 1) >>> 0) & 0xff;
-          rgba[o + 2] = Module._bridge_read_u8((base + 2) >>> 0) & 0xff;
+          rgba[o] = r;
+          rgba[o + 1] = g;
+          rgba[o + 2] = b;
           rgba[o + 3] = 255;
         }
       } else if (mode === "4B_BGRA") {
         for (let i = 0; i < pixelCount; i++) {
           const base = (bufAddr + i * 4) >>> 0;
+          const b = Module._bridge_read_u8(base) & 0xff;
+          const g = Module._bridge_read_u8((base + 1) >>> 0) & 0xff;
+          const r = Module._bridge_read_u8((base + 2) >>> 0) & 0xff;
+          if ((r | g | b) !== 0) nonZeroCount++;
           const o = i * 4;
-          rgba[o] = Module._bridge_read_u8((base + 2) >>> 0) & 0xff;
-          rgba[o + 1] = Module._bridge_read_u8((base + 1) >>> 0) & 0xff;
-          rgba[o + 2] = Module._bridge_read_u8(base) & 0xff;
+          rgba[o] = r;
+          rgba[o + 1] = g;
+          rgba[o + 2] = b;
           rgba[o + 3] = 255;
         }
       } else if (mode === "2B_565") {
@@ -202,6 +213,7 @@
           const lo = Module._bridge_read_u8(base) & 0xff;
           const hi = Module._bridge_read_u8((base + 1) >>> 0) & 0xff;
           const raw16 = (lo | (hi << 8)) & 0xffff;
+          if (raw16 !== 0) nonZeroCount++;
           const r5 = (raw16 >> 11) & 0x1f;
           const g6 = (raw16 >> 5) & 0x3f;
           const b5 = raw16 & 0x1f;
@@ -213,7 +225,7 @@
         }
       }
 
-      return rgba;
+      return { rgba, nonZeroCount };
     }
 
     function inspectRealMemory(Module, pixelMode, overrideBufAddr = null) {
@@ -227,7 +239,7 @@
 
       const w = 640;
       const h = 480;
-      const rgba = decodePixelsByMode(Module, bufAddr, w, h, pixelMode);
+      const decoded = decodePixelsByMode(Module, bufAddr, w, h, pixelMode);
 
       return {
         structBase,
@@ -237,7 +249,8 @@
         autoBufAddr,
         bufAddr,
         isManual: typeof overrideBufAddr === "number",
-        rgba
+        nonZeroCount: decoded.nonZeroCount,
+        rgba: decoded.rgba
       };
     }
 
@@ -254,8 +267,8 @@
         ctx.fillRect(0, 0, w, h);
       }
 
-      const boxW = 228;
-      const boxH = 176;
+      const boxW = 236;
+      const boxH = 192;
       const boxX = w - boxW - 10;
       const boxY = 10;
 
@@ -265,8 +278,8 @@
       ctx.lineWidth = 1;
       ctx.strokeRect(boxX, boxY, boxW, boxH);
 
-      const btn30 = { x: boxX + 8, y: boxY + 8, w: 68, h: 22 };
-      const btn60 = { x: boxX + 80, y: boxY + 8, w: 68, h: 22 };
+      const btn30 = { x: boxX + 8, y: boxY + 8, w: 72, h: 22 };
+      const btn60 = { x: boxX + 84, y: boxY + 8, w: 72, h: 22 };
       const btnMode = { x: boxX + 8, y: boxY + 34, w: boxW - 16, h: 22 };
       const btnAddr = { x: boxX + 8, y: boxY + 60, w: boxW - 16, h: 22 };
       hitboxes.fps30 = btn30;
@@ -278,12 +291,12 @@
       ctx.fillRect(btn30.x, btn30.y, btn30.w, btn30.h);
       ctx.fillStyle = "#ffffff";
       ctx.font = "11px monospace";
-      ctx.fillText("30 FPS", btn30.x + 12, btn30.y + 15);
+      ctx.fillText("30 FPS", btn30.x + 14, btn30.y + 15);
 
       ctx.fillStyle = view.targetFps === 60 ? "#0284c7" : "#1e293b";
       ctx.fillRect(btn60.x, btn60.y, btn60.w, btn60.h);
       ctx.fillStyle = "#ffffff";
-      ctx.fillText("60 FPS", btn60.x + 12, btn60.y + 15);
+      ctx.fillText("60 FPS", btn60.x + 14, btn60.y + 15);
 
       ctx.fillStyle = "#312e81";
       ctx.fillRect(btnMode.x, btnMode.y, btnMode.w, btnMode.h);
@@ -302,16 +315,18 @@
       const snap = view.memSnapshot || {
         widthVal: 0,
         heightVal: 0,
-        bufAddr: 0
+        bufAddr: 0,
+        nonZeroCount: 0
       };
 
       ctx.fillStyle = "#e2e8f0";
       ctx.font = "11px monospace";
       ctx.fillText(`F:${view.frame} REAL:${view.realFps}fps`, boxX + 10, boxY + 98);
       ctx.fillText(`BUF:0x${(snap.bufAddr >>> 0).toString(16)} (${snap.isManual ? "MAN" : "AUTO"})`, boxX + 10, boxY + 114);
-      ctx.fillText(`W:${snap.widthVal} H:${snap.heightVal}`, boxX + 10, boxY + 130);
+      ctx.fillText(`NZ:${snap.nonZeroCount} W:${snap.widthVal} H:${snap.heightVal}`, boxX + 10, boxY + 130);
       ctx.fillText(`CHG:${view.recentChgCount} EXT:${view.recentExtCount}`, boxX + 10, boxY + 146);
       ctx.fillText(`SAVE:${view.saveState}`, boxX + 10, boxY + 162);
+      ctx.fillText(`ERR:${view.lastErr || "NONE"}`, boxX + 10, boxY + 178, boxW - 16);
     }
 
     async function loadDatSources(Module, sources, appendLog) {
@@ -368,8 +383,8 @@
       const memAggMap = new Map();
       const extAggMap = new Map();
       const loadZoneCounts = new Map();
+      const otherBandCounts = new Map();
       let lastFlushTime = performance.now();
-      let earlyLoadLinesPrinted = 0;
 
       let running = true;
       let frameCount = 0;
@@ -392,6 +407,7 @@
         recentChgCount: 0,
         recentExtCount: 0,
         saveState: "NONE",
+        lastErr: "NONE",
         memSnapshot: null
       };
 
@@ -407,6 +423,24 @@
         }
         lastFlushTime = now;
 
+        if (loadZoneCounts.size > 0) {
+          const zParts = [];
+          for (const [zone, cnt] of loadZoneCounts.entries()) {
+            zParts.push(`${zone}:x${cnt}`);
+          }
+          loadZoneCounts.clear();
+          appendLog(`[LOAD_ZONES] ${zParts.join(" | ")}`);
+        }
+
+        if (otherBandCounts.size > 0) {
+          const sortedBands = Array.from(otherBandCounts.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 8)
+            .map(([band, cnt]) => `${band}(x${cnt})`);
+          otherBandCounts.clear();
+          appendLog(`[OTHER_BANDS] ${sortedBands.join(" | ")}`);
+        }
+
         const memParts = [];
         for (const [addr, info] of memAggMap.entries()) {
           if (info.chg > 0 || info.same > 0) {
@@ -416,7 +450,7 @@
           }
         }
         if (memParts.length > 0) {
-          appendLog(`[AGG_MEM] ${memParts.slice(0, 12).join(" | ")}${memParts.length > 12 ? ` (+${memParts.length - 12} more)` : ""}`);
+          appendLog(`[AGG_MEM] ${memParts.slice(0, 8).join(" | ")}${memParts.length > 8 ? ` (+${memParts.length - 8})` : ""}`);
         }
 
         const extParts = [];
@@ -428,15 +462,6 @@
         }
         if (extParts.length > 0) {
           appendLog(`[AGG_EXT] ${extParts.join(" | ")}`);
-        }
-
-        if (loadZoneCounts.size > 0) {
-          const zParts = [];
-          for (const [zone, cnt] of loadZoneCounts.entries()) {
-            zParts.push(`${zone}:x${cnt}`);
-          }
-          loadZoneCounts.clear();
-          appendLog(`[LOAD_ZONES] ${zParts.join(" | ")}`);
         }
       };
 
@@ -458,7 +483,7 @@
         const actualAddrHex = view.memSnapshot
           ? `0x${(view.memSnapshot.bufAddr >>> 0).toString(16)}`
           : (typeof cand.addr === "number" ? `0x${(cand.addr >>> 0).toString(16)}` : "AUTO");
-        appendLog(`[BUF_ADDR] ${cand.label} -> 参照中=${actualAddrHex}`);
+        appendLog(`[BUF_ADDR] ${cand.label} -> 参照中=${actualAddrHex} nz=${view.memSnapshot ? view.memSnapshot.nonZeroCount : 0}`);
       };
 
       const cyclePixelMode = () => {
@@ -505,6 +530,11 @@
         }
       });
 
+      window.addEventListener("error", (ev) => {
+        view.lastErr = ev.message || "WINDOW_ERR";
+        appendLog("[WIN_ERR] " + (ev.message || ev));
+      });
+
       renderRealMemoryToCanvas(canvas, view, hitboxes);
 
       try {
@@ -512,21 +542,20 @@
 
         const Module = await createModule({
           print: (text) => {
-            // MEM_LOAD / FP_LOAD の読み出し先番地を領域ごとに集計＆序盤数件だけ直接表示
             const mLoad = text.match(/\[(?:MEM_LOAD|FP_LOAD)[^\]]*\]\s+addr=(0x[0-9a-fA-F]+)/);
             if (mLoad) {
               const addrNum = parseInt(mLoad[1], 16) >>> 0;
               const zone = classifyDatZone(addrNum);
               loadZoneCounts.set(zone, (loadZoneCounts.get(zone) || 0) + 1);
-
-              if (frameCount <= 3 && earlyLoadLinesPrinted < 40) {
-                earlyLoadLinesPrinted++;
-                appendLog(`[EARLY_LOAD] ${mLoad[1]} zone=${zone}`);
+              if (zone === "OTHER") {
+                const band = (addrNum >>> 16) >>> 0;
+                const bandKey = `0x${(band * 0x10000).toString(16).padStart(6, "0")}`;
+                otherBandCounts.set(bandKey, (otherBandCounts.get(bandKey) || 0) + 1);
               }
               return;
             }
 
-            if (text.startsWith("[FP_STORE")) {
+            if (text.startsWith("[FP_STORE") || text.startsWith("[DAT_BULK")) {
               return;
             }
 
@@ -539,7 +568,6 @@
               if (!info) {
                 info = { chg: 0, same: 0, lastVal, firstSeen: true };
                 memAggMap.set(addr, info);
-                appendLog(`[NEW_MEM_CHG] addr=${addr} -> ${lastVal}`);
               }
               info.chg++;
               info.lastVal = lastVal;
@@ -569,7 +597,6 @@
               if (!info) {
                 info = { count: 0, lastRet: ret, firstSeen: true };
                 extAggMap.set(arg0, info);
-                appendLog(`[NEW_EXT_CALL] arg0=${arg0} -> ret=${ret}`);
               }
               info.count++;
               info.lastRet = ret;
@@ -598,20 +625,17 @@
                 });
                 pendingSaveTasks.push(task);
               }
-              appendLog("[C_STDOUT] " + text);
               return;
             }
 
-            if (text.startsWith("[STUB_STATS]")) {
-              if (frameCount === 1) {
-                appendLog("[C_STDOUT] " + text);
-              }
+            if (text.startsWith("[STUB_STATS]") || text.startsWith("[BRIDGE_RESET]")) {
               return;
             }
 
             appendLog("[C_STDOUT] " + text);
           },
           printErr: (text) => {
+            view.lastErr = text.slice(0, 32);
             appendLog("[C_STDERR] " + text);
           }
         });
@@ -681,11 +705,13 @@
 
               if (frameCount === 1) {
                 appendLog(
-                  `[RAF_FRAME_1] ret=${ret} cand=${view.bufCandidateLabel} buf=0x${view.memSnapshot.bufAddr.toString(16)} mode=${view.pixelMode}`
+                  `[RAF_FRAME_1] ret=${ret} cand=${view.bufCandidateLabel} buf=0x${view.memSnapshot.bufAddr.toString(16)} nz=${view.memSnapshot.nonZeroCount} mode=${view.pixelMode}`
                 );
               }
             } catch (loopErr) {
               running = false;
+              view.lastErr = (loopErr && loopErr.message) ? loopErr.message.slice(0, 32) : "LOOP_ERR";
+              renderRealMemoryToCanvas(canvas, view, hitboxes);
               flushAggregatedLogs(now, true);
               appendLog("[RAF_ERR] " + (loopErr && loopErr.stack ? loopErr.stack : loopErr));
               return;
@@ -695,9 +721,11 @@
           requestAnimationFrame(stepFrame);
         };
 
-        appendLog("[RAF_START] MEM_LOAD 番地照合ループ開始");
+        appendLog("[RAF_START] 真っ暗復旧＋帯域監視ループ開始");
         requestAnimationFrame(stepFrame);
       } catch (err) {
+        view.lastErr = (err && err.message) ? err.message.slice(0, 32) : "INIT_ERR";
+        renderRealMemoryToCanvas(canvas, view, hitboxes);
         appendLog("[ERR] " + (err && err.stack ? err.stack : err));
       }
     })();
